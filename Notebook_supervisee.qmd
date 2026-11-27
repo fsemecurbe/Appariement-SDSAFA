@@ -1,0 +1,261 @@
+---
+title: "Repérer les doublons dans une base de personnes"
+subtitle: "Une démarche simple et illustrée"
+author: "Noémie et François"
+lang: fr
+format:
+  html:
+    toc: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+---
+
+## Objectif
+
+Une même personne peut apparaître plusieurs fois dans une base, avec des informations légèrement différentes. L'objectif est de repérer ces doublons sans comparer toutes les lignes entre elles.
+
+## 1. Charger les données
+
+La base a été créé à l'aide de Claude. Je lui ai demandé de produire une table de 5000 lignes avec des doublons. Je lui ai demandé ensuite de la bruiter pour obtenir un résultat comparable à une base administrative. Voici un extrait :
+
+| id | Nom | Prénom | Sexe | Date de naissance | Adresse | Code postal | Ville | Téléphone | id personne |
+|-------:|--------|--------|:------:|--------|--------|:------:|--------|--------|-------:|
+| 1 | — | Manon | F | — | 22 rue Gambetta | 72100 | Le Mans | 0771340250 | 2765 |
+| 2 | Reby | Ema | F | 1977-12-25 | 15 rue des Tilleuls | 29200 | Brest | 0123477804 | 570 |
+
+La colonne *id_personne* correspond à un identifiant unique pour chaque personne. Toutes les occurrences d’une même personne, avant le bruitage des données, possèdent le même identifiant. Dans la réalité, nous ne disposons évidemment pas de cette information. L’objectif de la déduplication est donc de reconstituer cet identifiant en comparant les informations disponibles.
+
+```{r}
+library(reclin2)
+library(dplyr)
+library(readr)
+library(stringi)
+library(stringr)
+library(ggplot2)
+library(tidyr)
+base <- read_csv(
+  "bases/base_supervisee.csv",
+  col_types = cols(.default = col_character())
+)
+
+# Identifiant connu, utilisé uniquement pour vérifier les résultats
+verite <- base$id_personne
+```
+
+## 2. Préparer les informations : normalisation
+
+Il est primordial de nettoyer la base et de normaliser les champs afin de faciliter les comparaisons. On met les textes en minuscules, on retire les accents et la ponctuation, puis on harmonise les téléphones :
+
+| ID | Nom | Prénom | Sexe | Date de naissance | Adresse | Code postal | Ville | Téléphone | ID personne | Année |
+|------:|-------|-------|:-----:|-------|-------|:-----:|-------|-------|------:|------:|
+| 1 | — | manon | F | — | 22 rue gambetta | 72100 | le mans | 0771340250 | 2765 | — |
+| 2 | reby | ema | F | 1977-12-25 | 15 rue des tilleuls | 29200 | brest | 0123477804 | 570 | 1977 |
+
+```{r}
+nettoyer <- function(x) {
+  x |> stri_trans_general("Latin-ASCII") |> str_to_lower() |>
+    str_replace_all("[^a-z0-9 ]", " ") |> str_squish() |> na_if("")
+}
+
+nettoyer_adresse <- function(x) {
+  x |> stri_trans_general("Latin-ASCII") |> str_to_lower() |> na_if("")
+}
+
+
+
+base <- base |>
+  mutate(
+    nom = nettoyer(nom),
+    prenom = nettoyer(prenom),
+    ville = nettoyer(ville),
+    annee = str_sub(date_naissance, 1, 4),
+    adresse = nettoyer_adresse(adresse),
+    telephone = str_replace_all(telephone, "[^0-9]", "")
+  ) |>
+  mutate(telephone = na_if(telephone, ""))
+```
+
+## 3. Réduire le nombre de comparaisons
+
+Comparer toutes les lignes serait coûteux. On forme donc des groupes de personnes qui partagent des caractéristiques simples, par exemple le début du nom et l'année de naissance :
+
+| ID | Nom | Prénom | Sexe | Date de naissance | Adresse | Code postal | Ville | Téléphone | ID personne | Année | Groupe |
+|-----:|------|------|:----:|------|------|:----:|------|------|-----:|-----:|------|
+| 1 | — | manon | F | — | 22 rue gambetta | 72100 | le mans | 0771340250 | 2765 | — | ligne_1 |
+| 2 | reby | ema | F | 1977-12-25 | 15 rue des tilleuls | 29200 | brest | 0123477804 | 570 | 1977 | reb_ema_1977 |
+
+la table *paires* contient les paires de lignes à comparer (i.e appartenant au même groupe), par exemple :
+
+| .x   | .y   |
+|------|------|
+| 2680 | 3200 |
+| 1206 | 2760 |
+
+correspond à :
+
+::: {.table-scroll style=".table-scroll {   overflow-x: auto;   width: 100%; }  .table-scroll table {   min-width: 1400px;   white-space: nowrap; }"}
+| id.x | nom.x | prenom.x | sexe.x | date_naissance.x | adresse.x | code_postal.x | ville.x | telephone.x | id_personne.x | annee.x | groupe.x | id.y | nom.y | prenom.y | sexe.y | date_naissance.y | adresse.y | code_postal.y | ville.y | telephone.y | id_personne.y | annee.y | groupe.y |
+|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|:--|
+| 2680 | adam | julien | M | 1940-10-29 | 79 rue du stade | 21000 | dijon | 0988657073 | 4287 | 1940 | ada_jul_1940 | 3200 | adam | julien | NA | 1940-10-29 | 81 rue du stade | 21000 | dijon | 0988657073 | 4287 | 1940 | ada_jul_1940 |
+| 1206 | adam | monique | F | 1940-01-17 | 22 r. du moulin | 73000 | chambery | 33942705498 | 1219 | 1940 | ada_mon_1940 | 2760 | adam | monique | F | 1940-01-17 | 22 rue du moulin | 73000 | chambery | 0942705498 | 1219 | 1940 | ada_mon_1940 |
+:::
+
+```{r}
+base <- base |>
+  mutate(groupe = if_else(
+    is.na(nom) | is.na(prenom) | is.na(annee),
+    paste0("ligne_", row_number()),
+    paste0(str_sub(nom, 1, 3), "_", str_sub(prenom, 1, 3), "_", annee)
+  ))
+
+paires <- pair_blocking(
+  base, 
+  on = "groupe",
+  deduplication = TRUE
+)
+
+nrow(paires)
+```
+
+## 4. Comparer les paires candidates
+
+Les noms, prénoms, adresse et villes peuvent être considérés comme proches même s'ils ne sont pas parfaitement identiques. On utilise pour ce faire une pseudo-distance entre chaine de caractère (cmp_jarownkler). Les autres informations sont ici comparées à l'identique.
+
+Chaque paire contient à présent des indicateurs de concordance : nom proche ou non, prénom proche ou non, date de naissance identique ou non, etc.
+
+|   .x|   .y| nom| prenom|sexe |date_naissance |   adresse|code_postal | ville|telephone |
+|----:|----:|---:|------:|:----|:--------------|---------:|:-----------|-----:|:---------|
+| 2680| 3200|   1|      1|NA   |TRUE           | 0.9111111|TRUE        |     1|TRUE      |
+| 1206| 2760|   1|      1|TRUE |TRUE           | 0.8527778|TRUE        |     1|FALSE     |
+
+```{r}
+variables <- c("nom", "prenom", "sexe", "date_naissance",
+               "adresse", "code_postal", "ville", "telephone")
+
+paires <- compare_pairs(
+  paires,
+  on = variables,
+  comparators = list(
+    nom = cmp_jarowinkler(0.90),
+    prenom = cmp_jarowinkler(0.90),
+    adresse = cmp_jarowinkler(0.90),
+    ville = cmp_jarowinkler(0.90)
+  ),
+  default_comparator = cmp_identical(),
+  inplace = TRUE
+)
+
+paires$vraie_paire = (base[paires$.x,'id_personne']==base[paires$.y,'id_personne']) * 1
+```
+
+
+## 5. Comment synthétiser cette information pour déterminer si deux paires correpondent au même individu
+
+
+### 5.1 Calculer un score simple
+
+On utilise un score simple somme de toutes les comparaisons (TRUE=1 et FALSE=0) :
+
+|   .x|   .y| nom| prenom|sexe |date_naissance |   adresse|code_postal | ville|telephone |    score| vraie_paire|
+|----:|----:|---:|------:|:----|:--------------|---------:|:-----------|-----:|:---------|--------:|-----------:|
+| 2680| 3200|   1|      1|NA   |TRUE           | 0.9111111|TRUE        |     1|TRUE      | 6.911111| TRUE       |
+| 1206| 2760|   1|      1|TRUE |TRUE           | 0.8527778|TRUE        |     1|FALSE     | 6.852778| TRUE       |
+
+
+```{r}
+paires = paires |> mutate(score = rowSums(pick(all_of(variables)), na.rm = TRUE))
+
+ggplot(paires, aes(x = score)) +
+  geom_histogram(bins = 8, fill = "steelblue",color = "white" ) +
+  labs(title = "Distribution des Scores", x = "Score", y = "Effectif") +
+  theme_minimal()
+```
+
+
+### 5.2 Choisir le seuil de Score
+
+Comment déterminer le seuil de score au-delà duquel deux enregistrements désignent la même personne ? La colonne `id_personne` est connue dans cette base fictive. Elle permet de vérifier si les paires retenues concernent réellement la même personne. On peut l'utiliser pour calculer deux métriques en faisant varier le seuil de score entre 1 et 8 :
+
+- **Précision** : part des paires retenues qui sont de vraies paires.
+- **Rappel** : part des vraies paires qui ont été retrouvées.
+  
+Monter le seuil augmente la précision mais baisse le rappel, et inversement. Le choix du seuil dépend de vos exigences métiers, car on ne peut pas être bon simultanément sur les deux : il faut trouver un compromis. 
+
+
+```{r}
+precision = c()
+rappel = c()
+
+seuils <- seq(1, 8, by = 0.05)
+
+for (seuil in seuils) {
+  
+  prediction = paires$score >= seuil
+  
+  TP <- sum(prediction & paires$vraie_paire, na.rm = TRUE)
+  FP <- sum(prediction & !paires$vraie_paire, na.rm = TRUE)
+  FN <- sum(!prediction & paires$vraie_paire, na.rm = TRUE)
+  
+  precision <- append(precision, TP / (TP + FP))
+  rappel    <- append(rappel, TP / (TP + FN))
+}
+
+courbe <- data.frame(seuil = seuils, precision = precision, rappel = rappel)
+
+courbe_long <- pivot_longer(courbe, cols = c(precision, rappel),
+                            names_to = "mesure", values_to = "valeur")
+
+ggplot(courbe_long, aes(x = seuil, y = valeur, color = mesure)) +
+  geom_line(linewidth = 1) +
+  scale_y_continuous(limits = c(0, 1)) +
+  scale_color_manual(values = c(precision = "#1f77b4", rappel = "#d62728"),
+                     labels = c(precision = "Précision", rappel = "Rappel")) +
+  labs(x = "Seuil", y = "Valeur", color = NULL,
+       title = "Précision et rappel selon le seuil") +
+  theme_minimal()
+
+
+
+```
+
+## 5.3 Comment améliorer notre score et le transformer en probabilité
+
+Dans l’approche précédente, le score n’est pas totalement satisfaisant : toutes les composantes ont la même pondération. Nous allons y remédier avec une régression logistique, qui fournit, en fonction des composantes, la probabilité que deux enregistrements correspondent à un même individu.
+
+Avant cela, on remplace les NA par des FALSE (une donnée manquante est donc traitée comme un désaccord).
+```{r}
+
+paires <- paires |> 
+              mutate(across(everything(), as.numeric)) |>
+              replace_na(as.list(setNames(rep(0, ncol(paires)), names(paires))))
+
+```
+
+Maintenant, on peut calibrer notre modèle :
+```{r}
+modele <- glm(
+  vraie_paire ~ nom + prenom + sexe + date_naissance +
+                adresse + code_postal + ville + telephone,
+  data   = paires,   # ou votre table complète
+  family = binomial
+)
+paires$proba <- predict(modele, newdata = paires, type = "response")
+
+summary(modele)
+```
+
+On obtient cette table avec une probabilité que les paires correspondent à la même personne : 
+
+|   .x|   .y| nom| prenom| sexe| date_naissance|   adresse| code_postal| ville| telephone| vraie_paire|    score| proba|
+|----:|----:|---:|------:|----:|--------------:|---------:|-----------:|-----:|---------:|-----------:|--------:|-----:|
+| 2680| 3200|   1|      1|    0|              1| 0.9111111|           1|     1|         1|           1| 6.911111|     1|
+| 1206| 2760|   1|      1|    1|              1| 0.8527778|           1|     1|         0|           1| 6.852778|     1|
+
+
+Notre approche est ici simplifiée. Dans une situation réelle, des gestionnaires vérifieraient un échantillon de paires pour déterminer si elles désignent la même personne ; le modèle serait estimé sur cet échantillon, puis appliqué à l’ensemble des paires.
+
+Il reste à choisir ensuite la probabilité seuil comme précédemment.
+

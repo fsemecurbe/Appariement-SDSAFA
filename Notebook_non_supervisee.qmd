@@ -1,0 +1,219 @@
+---
+title: "Recherche de doublons non supervisée avec reclin2"
+subtitle: "Blocage multi-passes, modèle de Fellegi-Sunter estimé par EM"
+lang: fr
+format:
+  html:
+    toc: true
+    toc-title: "Sommaire"
+    number-sections: true
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+---
+
+## Principe
+
+On cherche les enregistrements qui désignent une même personne dans une base de 20 050 lignes, **sans utiliser d'étiquettes** pour l'apprentissage. La démarche suit les étapes classiques du chaînage d'enregistrements :
+
+1. normalisation des champs ;
+2. blocage (réduction du nombre de paires à comparer) ;
+3. comparaison des paires champ par champ ;
+4. estimation non supervisée du modèle de Fellegi-Sunter par EM ;
+5. décision (seuil) puis regroupement des paires retenues en clusters ;
+
+## Paramètres et packages
+
+```{r}
+#| label: setup
+# install.packages(c("reclin2", "data.table", "stringi", "knitr"))
+library(reclin2)
+library(data.table)
+library(stringi)
+
+FICHIER_BASE   <- "bases/BaseNonSupervisee.csv"
+FICHIER_VERITE <- "bases/BaseNonSuperviseeVerite.csv"   # utilisé uniquement pour l'évaluation
+SEUIL          <- 0.30   # probabilité a posteriori minimale pour déclarer un doublon
+```
+
+## Lecture des données
+
+Tout est lu en texte pour ne pas perdre les zéros initiaux (téléphones, codes postaux).
+
+```{r}
+#| label: lecture
+dt <- fread(FICHIER_BASE, colClasses = "character", na.strings = "")
+dt[, id := as.integer(id)]
+dim(dt)
+knitr::kable(head(dt, 8))
+```
+
+Part de valeurs manquantes par champ :
+
+```{r}
+#| label: manquants
+knitr::kable(100*round(colMeans(is.na(dt)), 3), col.names = "Part de NA")
+```
+
+## Normalisation
+
+Étape indispensable avant toute comparaison : accents retirés, majuscules, abréviations d'adresse dépliées (`r.` → `RUE`), téléphones ramenés à 10 chiffres (`+33` → `0`), codes postaux et dates invalides mis à `NA`.
+
+```{r}
+#| label: normalisation
+norm_txt <- function(x) {
+  x <- toupper(stri_trans_general(x, "Latin-ASCII"))
+  x <- gsub("[^A-Z0-9 ]", " ", x)
+  trimws(gsub("\\s+", " ", x))
+}
+norm_adr <- function(x) {
+  x <- norm_txt(x)
+  x <- gsub("\\bR\\b",  "RUE",       x)
+  x <- gsub("\\bAV\\b", "AVENUE",    x)
+  x <- gsub("\\bCH\\b", "CHEMIN",    x)
+  x <- gsub("\\bBD\\b", "BOULEVARD", x)
+  x <- gsub("\\bIMP\\b","IMPASSE",   x)
+  x
+}
+norm_tel <- function(x) {
+  t <- gsub("[^0-9+]", "", x)
+  t <- sub("^\\+33", "0", t)
+  t[!grepl("^0[0-9]{9}$", t)] <- NA
+  t
+}
+
+dt[, `:=`(
+  nom            = norm_txt(nom),
+  prenom         = norm_txt(prenom),
+  ville          = norm_txt(ville),
+  adresse        = norm_adr(adresse),
+  telephone      = norm_tel(telephone),
+  code_postal    = fifelse(grepl("^[0-9]{5}$", code_postal), code_postal, NA_character_),
+  date_naissance = fifelse(grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", date_naissance),
+                           date_naissance, NA_character_)
+)]
+dt[, annee := substr(date_naissance, 1, 4)]
+knitr::kable(head(dt, 8))
+```
+
+## Blocage multi-passes
+
+Comparer toutes les paires représenterait environ 200 millions de comparaisons. On ne compare que les paires qui partagent au moins une clé de blocage, parmi deux :
+
+| Passe | Clé de blocage |
+|:--|:--|
+| 1 | date de naissance exacte |
+| 2 | téléphone normalisé exact |
+
+Chaque champ contient environ 10 % de valeurs manquantes et des fautes, d'où l'intérêt de plusieurs passes dont on prend l'**union**. Une valeur manquante dans la clé produit une clé unique, afin que tous les `NA` ne tombent pas dans un même bloc géant.
+
+```{r}
+#| label: blocage
+cle <- function(...) {
+  parts <- list(...)
+  k    <- do.call(paste, c(parts, sep = "|"))
+  manq <- Reduce(`|`, lapply(parts, is.na))
+  k[manq] <- paste0("seul_", which(manq))
+  k
+}
+dt[, `:=`(
+  b_date  = cle(date_naissance),
+  b_tel   = cle(telephone) # Vous rajouter ici les blocking rules
+)]
+
+# Union de paires issues de plusieurs blocages (sans doublon de paire)
+union_pairs <- function(...) {
+  ps  <- list(...)
+  out <- unique(rbindlist(ps), by = c(".x", ".y"))
+  for (a in setdiff(names(attributes(ps[[1]])),
+                    c("names", "row.names", ".internal.selfref", "class")))
+    setattr(out, a, attr(ps[[1]], a))
+  setattr(out, "class", class(ps[[1]]))
+  out
+}
+
+passes <- lapply(c("b_date", "b_tel"), function(b) #rajouter les noms des blocking rules
+  pair_blocking(dt, dt, on = b, deduplication = TRUE))
+
+
+pairs <- do.call(union_pairs, passes)
+
+knitr::kable(
+  data.frame(passe = c(names(passes), "UNION"),
+             paires = c(sapply(passes, nrow), nrow(pairs))),
+  format.args = list(big.mark = " "), caption = "Nombre de paires candidates par blocking rules")
+```
+
+## Comparaison des paires
+
+Les noms, prénoms, adresses, villes, dates et téléphones sont comparés par Jaro-Winkler avec un seuil (comparaison binaire accord / désaccord). Le sexe et le code postal sont comparés par égalité stricte. Si un des deux champs manque, la comparaison vaut `NA` et n'apporte aucune information au modèle.
+
+```{r}
+#| label: comparaison
+champs <- c("nom", "prenom", "sexe", "date_naissance",
+            "adresse", "code_postal", "ville", "telephone")
+
+pairs <- compare_pairs(
+  pairs, on = champs,
+  comparators = list(
+    nom            = cmp_jarowinkler(0.50), 
+    prenom         = cmp_jarowinkler(0.50),
+    date_naissance = cmp_jarowinkler(0.50),    
+    adresse        = cmp_jarowinkler(0.50),
+    ville          = cmp_jarowinkler(0.50),
+    telephone      = cmp_jarowinkler(0.50)
+  ),
+  default_comparator = cmp_identical(),       
+  inplace = TRUE
+)
+```
+
+## Estimation non supervisée par EM
+
+`problink_em()` estime, sans aucune étiquette, pour chaque champ la probabilité **m** d'accord parmi les vrais doublons et la probabilité **u** d'accord parmi les non-doublons, ainsi que la proportion de doublons parmi les paires candidates.
+
+```{r}
+#| label: em
+m <- problink_em(~ nom + prenom + sexe + date_naissance +
+                   adresse + code_postal + ville + telephone,
+                 data = pairs)
+print(m)
+```
+
+On calcule ensuite la probabilité a posteriori qu'une paire soit un doublon et on applique le seuil.
+
+```{r}
+#| label: decision
+pairs <- predict(m, pairs, type = "mpost", add = TRUE, binary = TRUE)
+pairs <- select_threshold(pairs, "selected", score = "mpost", threshold = SEUIL)
+
+cat("Paires retenues :", sum(pairs$selected), "sur", nrow(pairs), "\n")
+hist(pairs$mpost, breaks = 50, main = "Probabilité a posteriori de doublon",
+     xlab = "mpost", col = "grey80", border = "white")
+abline(v = SEUIL, col = "red", lty = 2)
+```
+
+## Regroupement en clusters
+
+Les paires retenues sont regroupées par fermeture transitive : si A~B et B~C, alors A, B et C forment un même groupe. 
+
+```{r}
+#| label: clusters
+res <- deduplicate_equivalence(pairs, "id_groupe", selection = "selected")
+res <- as.data.table(res)
+res[is.na(id_groupe), id_groupe := max(res$id_groupe, na.rm = TRUE) + .I]  # sécurité
+
+cat("Lignes :", nrow(res), "| groupes estimés :", uniqueN(res$id_groupe), "\n")
+knitr::kable(as.data.frame(table(taille = table(res$id_groupe))),
+             col.names = c("Taille du groupe", "Nombre de groupes"))
+
+fwrite(res[, .(id, id_groupe)], "resultat_dedoublonnage.csv")
+```
+
+Le fichier `resultat_dedoublonnage.csv` contient l'identifiant de groupe estimé pour chaque ligne. Vous pouvez tester votre résultat en le déposant [ici]( https://observablehq.com/@francoissemecurbe/evaluation-des-vos-resultats)
+
+
