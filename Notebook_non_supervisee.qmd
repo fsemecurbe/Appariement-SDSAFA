@@ -26,14 +26,19 @@ On cherche les enregistrements qui désignent une même personne dans une base d
 4. estimation non supervisée du modèle de Fellegi-Sunter par EM ;
 5. décision (seuil) puis regroupement des paires retenues en clusters ;
 
+Les manipulations de données sont faites avec **dplyr** ; la table n'est convertie en `data.table` qu'au moment de la passer à reclin2, qui travaille en interne avec ce format.
+
 ## Paramètres et packages
 
 ```{r}
 #| label: setup
-# install.packages(c("reclin2", "data.table", "stringi", "knitr"))
+# install.packages(c("reclin2", "dplyr", "readr", "stringi", "knitr"))
 library(reclin2)
-library(data.table)
+library(dplyr)
+library(readr)
 library(stringi)
+# data.table n'est pas chargé : on appelle seulement data.table::as.data.table()
+# au moment de passer la table à reclin2 (qui dépend déjà de data.table).
 
 FICHIER_BASE   <- "bases/BaseNonSupervisee.csv"
 FICHIER_VERITE <- "bases/BaseNonSuperviseeVerite.csv"   # utilisé uniquement pour l'évaluation
@@ -46,8 +51,10 @@ Tout est lu en texte pour ne pas perdre les zéros initiaux (téléphones, codes
 
 ```{r}
 #| label: lecture
-dt <- fread(FICHIER_BASE, colClasses = "character", na.strings = "")
-dt[, id := as.integer(id)]
+dt <- read_csv(FICHIER_BASE,
+               col_types = cols(.default = col_character()),
+               na = "") |>
+  mutate(id = as.integer(id))
 dim(dt)
 knitr::kable(head(dt, 8))
 ```
@@ -86,17 +93,18 @@ norm_tel <- function(x) {
   t
 }
 
-dt[, `:=`(
-  nom            = norm_txt(nom),
-  prenom         = norm_txt(prenom),
-  ville          = norm_txt(ville),
-  adresse        = norm_adr(adresse),
-  telephone      = norm_tel(telephone),
-  code_postal    = fifelse(grepl("^[0-9]{5}$", code_postal), code_postal, NA_character_),
-  date_naissance = fifelse(grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", date_naissance),
-                           date_naissance, NA_character_)
-)]
-dt[, annee := substr(date_naissance, 1, 4)]
+dt <- dt |>
+  mutate(
+    nom            = norm_txt(nom),
+    prenom         = norm_txt(prenom),
+    ville          = norm_txt(ville),
+    adresse        = norm_adr(adresse),
+    telephone      = norm_tel(telephone),
+    code_postal    = if_else(grepl("^[0-9]{5}$", code_postal), code_postal, NA_character_),
+    date_naissance = if_else(grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", date_naissance),
+                             date_naissance, NA_character_),
+    annee          = substr(date_naissance, 1, 4)
+  )
 knitr::kable(head(dt, 8))
 ```
 
@@ -120,31 +128,40 @@ cle <- function(...) {
   k[manq] <- paste0("seul_", which(manq))
   k
 }
-dt[, `:=`(
-  b_date  = cle(date_naissance),
-  b_tel   = cle(telephone) # Vous rajouter ici les blocking rules
-)]
+
+dt <- dt |>
+  mutate(
+    b_date = cle(date_naissance),
+    b_tel  = cle(telephone)   # Vous rajouter ici les blocking rules
+  )
+
+# Conversion en data.table juste avant reclin2
+dt_rc <- data.table::as.data.table(dt)
 
 # Union de paires issues de plusieurs blocages (sans doublon de paire)
 union_pairs <- function(...) {
   ps  <- list(...)
-  out <- unique(rbindlist(ps), by = c(".x", ".y"))
+  out <- lapply(ps, as_tibble) |>
+    bind_rows() |>
+    distinct(.x, .y, .keep_all = TRUE) |>
+    data.table::as.data.table()
+  # on recopie les attributs reclin2 (x, y, deduplication, ...) de la première passe
   for (a in setdiff(names(attributes(ps[[1]])),
                     c("names", "row.names", ".internal.selfref", "class")))
-    setattr(out, a, attr(ps[[1]], a))
-  setattr(out, "class", class(ps[[1]]))
+    attr(out, a) <- attr(ps[[1]], a)
+  class(out) <- class(ps[[1]])
   out
 }
 
-passes <- lapply(c("b_date", "b_tel"), function(b) #rajouter les noms des blocking rules
-  pair_blocking(dt, dt, on = b, deduplication = TRUE))
+regles <- c("b_date", "b_tel")   # rajouter les noms des blocking rules
+passes <- lapply(setNames(regles, regles), function(b)
+  pair_blocking(dt_rc, dt_rc, on = b, deduplication = TRUE))
 
-
-pairs <- do.call(union_pairs, passes)
+pairs <- do.call(union_pairs, unname(passes))
 
 knitr::kable(
-  data.frame(passe = c(names(passes), "UNION"),
-             paires = c(sapply(passes, nrow), nrow(pairs))),
+  tibble(passe  = c(names(passes), "UNION"),
+         paires = c(sapply(passes, nrow), nrow(pairs))),
   format.args = list(big.mark = " "), caption = "Nombre de paires candidates par blocking rules")
 ```
 
@@ -160,15 +177,15 @@ champs <- c("nom", "prenom", "sexe", "date_naissance",
 pairs <- compare_pairs(
   pairs, on = champs,
   comparators = list(
-    nom            = cmp_jarowinkler(0.50), 
+    nom            = cmp_jarowinkler(0.50),
     prenom         = cmp_jarowinkler(0.50),
-    date_naissance = cmp_jarowinkler(0.50),    
+    date_naissance = cmp_jarowinkler(0.50),
     adresse        = cmp_jarowinkler(0.50),
     ville          = cmp_jarowinkler(0.50),
     telephone      = cmp_jarowinkler(0.50)
   ),
-  default_comparator = cmp_identical(),       
-  inplace = TRUE
+  default_comparator = cmp_identical(),
+  inplace = FALSE
 )
 ```
 
@@ -199,21 +216,29 @@ abline(v = SEUIL, col = "red", lty = 2)
 
 ## Regroupement en clusters
 
-Les paires retenues sont regroupées par fermeture transitive : si A~B et B~C, alors A, B et C forment un même groupe. 
+Les paires retenues sont regroupées par fermeture transitive : si A~B et B~C, alors A, B et C forment un même groupe. Le résultat de reclin2 est reconverti en tibble pour la suite.
 
 ```{r}
 #| label: clusters
-res <- deduplicate_equivalence(pairs, "id_groupe", selection = "selected")
-res <- as.data.table(res)
-res[is.na(id_groupe), id_groupe := max(res$id_groupe, na.rm = TRUE) + .I]  # sécurité
+res <- deduplicate_equivalence(pairs, "id_groupe", selection = "selected") |>
+  as_tibble()
 
-cat("Lignes :", nrow(res), "| groupes estimés :", uniqueN(res$id_groupe), "\n")
-knitr::kable(as.data.frame(table(taille = table(res$id_groupe))),
-             col.names = c("Taille du groupe", "Nombre de groupes"))
+# sécurité : un identifiant de groupe unique pour toute ligne restée sans groupe
+res <- res |>
+  mutate(id_groupe = if_else(is.na(id_groupe),
+                             max(id_groupe, na.rm = TRUE) + cumsum(is.na(id_groupe)),
+                             id_groupe))
 
-fwrite(res[, .(id, id_groupe)], "resultat_dedoublonnage.csv")
+cat("Lignes :", nrow(res), "| groupes estimés :", n_distinct(res$id_groupe), "\n")
+
+res |>
+  count(id_groupe, name = "taille") |>
+  count(taille, name = "nb_groupes") |>
+  knitr::kable(col.names = c("Taille du groupe", "Nombre de groupes"))
+
+res |>
+  select(id, id_groupe) |>
+  write_csv("resultat_dedoublonnage.csv")
 ```
 
 Le fichier `resultat_dedoublonnage.csv` contient l'identifiant de groupe estimé pour chaque ligne. Vous pouvez tester votre résultat en le déposant [ici]( https://observablehq.com/@francoissemecurbe/evaluation-des-vos-resultats)
-
-
